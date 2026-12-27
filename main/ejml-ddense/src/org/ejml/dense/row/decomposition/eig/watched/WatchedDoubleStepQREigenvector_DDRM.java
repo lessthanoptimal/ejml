@@ -22,9 +22,11 @@ import org.ejml.data.Complex_F64;
 import org.ejml.data.DMatrixRMaj;
 import org.ejml.dense.row.CommonOps_DDRM;
 import org.ejml.dense.row.NormOps_DDRM;
+import org.ejml.dense.row.SingularOps_DDRM;
 import org.ejml.dense.row.SpecializedOps_DDRM;
 import org.ejml.dense.row.decomposition.TriangularSolver_DDRM;
 import org.ejml.dense.row.factory.LinearSolverFactory_DDRM;
+import org.ejml.dense.row.linsol.svd.SolveNullSpaceSvd_DDRM;
 import org.ejml.interfaces.linsol.LinearSolverDense;
 
 import java.util.Arrays;
@@ -92,7 +94,8 @@ public class WatchedDoubleStepQREigenvector_DDRM {
     public boolean extractVectors( DMatrixRMaj Q_h ) {
 
         Arrays.fill(eigenvectorTemp.data, 0);
-        // extract eigenvectors from the shur matrix
+        int[] indices = new int[N];
+        // extract eigenvectors from the Schur matrix
         // start at the top left corner of the matrix
         boolean triangular = true;
         for (int i = 0; i < N; i++) {
@@ -103,7 +106,8 @@ public class WatchedDoubleStepQREigenvector_DDRM {
                 triangular = false;
 
             if (c.isReal() && eigenvectors[N - i - 1] == null) {
-                solveEigenvectorDuplicateEigenvalue(c.real, i, triangular);
+                if (!solveEigenvectorDuplicateEigenvalue(c.real, i, triangular, indices))
+                    return false;
             }
         }
 
@@ -124,47 +128,89 @@ public class WatchedDoubleStepQREigenvector_DDRM {
         return true;
     }
 
-    private void solveEigenvectorDuplicateEigenvalue( double real, int first, boolean isTriangle ) {
-
-        double scale = Math.abs(real);
-        if (scale == 0) scale = 1;
-
-        eigenvectorTemp.reshape(N, 1, false);
-        eigenvectorTemp.zero();
-
-        if (first > 0) {
-            if (isTriangle) {
-                solveUsingTriangle(real, first, eigenvectorTemp);
-            } else {
-                solveWithLU(real, first, eigenvectorTemp);
-            }
-        }
-
-        eigenvectorTemp.reshape(N, 1, false);
-
-        for (int i = first; i < N; i++) {
+    private boolean solveEigenvectorDuplicateEigenvalue( double real, int first, boolean isTriangle, int[] indices ) {
+        double tol = 100.0*UtilEjml.EPS*Math.abs(real);
+        int count = 1;
+        indices[0] = first;
+        boolean coupled = false;
+        for (int i = first + 1; i < N; i++) {
             Complex_F64 c = implicit.eigenvalues[N - i - 1];
+            if (!c.isReal() || (c.real != real && Math.abs(c.real - real) >= tol))
+                continue;
 
-            if (c.isReal() && Math.abs(c.real - real)/scale < 100.0*UtilEjml.EPS) {
-                eigenvectorTemp.data[i] = 1;
-
-                DMatrixRMaj v = new DMatrixRMaj(N, 1);
-                CommonOps_DDRM.multTransA(Q, eigenvectorTemp, v);
-                eigenvectors[N - i - 1] = v;
-                NormOps_DDRM.normalizeF(v);
-
-                eigenvectorTemp.data[i] = 0;
+            indices[count++] = i;
+            for (int row = first; row < i; row++) {
+                if (implicit.A.get(row, i) != 0) {
+                    coupled = true;
+                    break;
+                }
             }
         }
+
+        // Partition the Schur form at the first and last occurrence. Only the middle
+        // block can be singular. For uncoupled columns its coordinate vectors suffice.
+        DMatrixRMaj basis = null;
+        int available = count;
+        int end = indices[count - 1] + 1;
+        if (coupled) {
+            DMatrixRMaj shifted = CommonOps_DDRM.extract(implicit.A, first, end, first, end);
+            for (int i = 0; i < shifted.numRows; i++) {
+                shifted.add(i, i, -real);
+            }
+
+            var svd = new SolveNullSpaceSvd_DDRM();
+            basis = new DMatrixRMaj(shifted.numRows, count);
+            if (!svd.process(shifted, count, basis))
+                return false;
+
+            // A defective eigenvalue has fewer independent directions than occurrences.
+            double threshold = Math.max(tol, SingularOps_DDRM.singularThreshold(svd.getSvd()));
+            int nullity = SingularOps_DDRM.nullity(svd.getSvd(), threshold);
+            available = Math.max(1, Math.min(count, nullity));
+        }
+
+        for (int k = 0; k < count; k++) {
+            eigenvectorTemp.reshape(N, 1, false);
+            eigenvectorTemp.zero();
+            // Solve (T11 - lambda I)x = -T12*y with a separate RHS for each direction y.
+            // The SVD basis is in decreasing order of singular value.
+            int column = count - 1 - k%available;
+            if (first > 0) {
+                if (basis == null) {
+                    SpecializedOps_DDRM.subvector(implicit.A, 0, indices[k], first, false, 0, eigenvectorTemp);
+                } else {
+                    for (int row = 0; row < first; row++) {
+                        for (int j = first; j < end; j++) {
+                            eigenvectorTemp.data[row] += implicit.A.get(row, j)*basis.get(j - first, column);
+                        }
+                    }
+                }
+                CommonOps_DDRM.changeSign(eigenvectorTemp);
+                if (isTriangle) {
+                    solveUsingTriangle(real, first, eigenvectorTemp);
+                } else {
+                    solveWithLU(real, first, eigenvectorTemp);
+                }
+            }
+
+            eigenvectorTemp.reshape(N, 1, false);
+            if (basis == null) {
+                eigenvectorTemp.data[indices[k]] = 1;
+            } else {
+                SpecializedOps_DDRM.subvector(basis, 0, column, end - first, false, first, eigenvectorTemp);
+            }
+            DMatrixRMaj v = new DMatrixRMaj(N, 1);
+            CommonOps_DDRM.multTransA(Q, eigenvectorTemp, v);
+            eigenvectors[N - indices[k] - 1] = v;
+            NormOps_DDRM.normalizeF(v);
+        }
+        return true;
     }
 
     private void solveUsingTriangle( double real, int index, DMatrixRMaj r ) {
         for (int i = 0; i < index; i++) {
             implicit.A.add(i, i, -real);
         }
-
-        SpecializedOps_DDRM.subvector(implicit.A, 0, index, index, false, 0, r);
-        CommonOps_DDRM.changeSign(r);
 
         TriangularSolver_DDRM.solveU(implicit.A.data, r.data, implicit.A.numRows, 0, index);
 
@@ -183,9 +229,6 @@ public class WatchedDoubleStepQREigenvector_DDRM {
         }
 
         r.reshape(index, 1, false);
-
-        SpecializedOps_DDRM.subvector(implicit.A, 0, index, index, false, 0, r);
-        CommonOps_DDRM.changeSign(r);
 
         // TODO this must be very inefficient
         if (!solver.setA(A))
