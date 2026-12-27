@@ -66,6 +66,7 @@ public class TestWatchedDoubleStepQRDecomposition_DDRM extends GeneralEigenDecom
         // A Jordan block has only one independent eigenvector.
         for (var A : new DMatrixRMaj[]{
                 new DMatrixRMaj(new double[][]{{1, 1}, {0, 1}}),
+                new DMatrixRMaj(new double[][]{{0, Double.MAX_VALUE}, {0, 0}}),
                 new DMatrixRMaj(new double[][]{{0, UtilEjml.EPS}, {0, 0}})}) {
             assertTrue(safeDecomposition(alg, A));
             for (int i = 0; i < 2; i++) {
@@ -74,6 +75,37 @@ public class TestWatchedDoubleStepQRDecomposition_DDRM extends GeneralEigenDecom
                 assertEquals(0, v.get(1), UtilEjml.TEST_F64);
             }
         }
+    }
+
+    @Test void repeatedRealEigenvalueLargeShift() {
+        // Shifting the middle diagonal by the repeated eigenvalue would overflow.
+        double x = Double.MAX_VALUE*0.75;
+        checkLargeRepeated(new double[][]{{x, 0, 0}, {0, -x, x}, {0, 0, x}}, x);
+    }
+
+    @Test void repeatedRealEigenvalueLargeRhs() {
+        // A unit direction in the coupled block can overflow T12*y before back substitution.
+        double x = Double.MAX_VALUE*0.9;
+        checkLargeRepeated(new double[][]{{x, x, -x, x}, {0, 1, 1, 1}, {0, 0, 2, 1}, {0, 0, 0, 1}}, x);
+    }
+
+    private void checkLargeRepeated( double[][] data, double scale ) {
+        computeVectors = true;
+        var alg = createDecomposition();
+        assertTrue(safeDecomposition(alg, new DMatrixRMaj(data)));
+        // Compare A*v = lambda*v after scaling, since normPInf(A) is infinite.
+        for (int i = 0; i < data.length; i++) {
+            var v = alg.getEigenVector(i);
+            assertEquals(1, NormOps_DDRM.normF(v), UtilEjml.TEST_F64);
+            for (int row = 0; row < data.length; row++) {
+                double sum = 0;
+                for (int col = 0; col < data.length; col++) {
+                    sum += (data[row][col]/scale)*v.get(col);
+                }
+                assertEquals((alg.getEigenvalue(i).real/scale)*v.get(row), sum, UtilEjml.TEST_F64);
+            }
+        }
+        testVectorsLinearlyIndependent(alg);
     }
 
     @Test void tinyRealEigenvalue() {

@@ -154,8 +154,12 @@ public class WatchedDoubleStepQREigenvector_DDRM {
         int end = indices[count - 1] + 1;
         if (coupled) {
             DMatrixRMaj shifted = CommonOps_DDRM.extract(implicit.A, first, end, first, end);
+            // A coupled block is nonzero. Scale before shifting so opposite signs can't
+            // overflow the diagonal, or a large singular value overflow the rank threshold.
+            double scale = Math.max(Math.abs(real), CommonOps_DDRM.elementMaxAbs(shifted));
+            CommonOps_DDRM.divide(shifted, scale);
             for (int i = 0; i < shifted.numRows; i++) {
-                shifted.add(i, i, -real);
+                shifted.add(i, i, -real/scale);
             }
 
             var svd = new SolveNullSpaceSvd_DDRM();
@@ -164,9 +168,14 @@ public class WatchedDoubleStepQREigenvector_DDRM {
                 return false;
 
             // A defective eigenvalue has fewer independent directions than occurrences.
-            double threshold = Math.max(tol, SingularOps_DDRM.singularThreshold(svd.getSvd()));
+            double threshold = Math.max(tol/scale, SingularOps_DDRM.singularThreshold(svd.getSvd()));
             int nullity = SingularOps_DDRM.nullity(svd.getSvd(), threshold);
             available = Math.max(1, Math.min(count, nullity));
+
+            // T12*y can overflow even when the solution is finite. Rescale the whole
+            // direction before forming the RHS. The final normalization removes this factor.
+            if (first > 0 && CommonOps_DDRM.elementMaxAbs(implicit.A) > Double.MAX_VALUE/basis.numRows)
+                CommonOps_DDRM.divide(basis, basis.numRows);
         }
 
         for (int k = 0; k < count; k++) {
